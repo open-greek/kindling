@@ -1,16 +1,15 @@
 //! EPUB repair pass for common Kindle ingest issues.
 //!
 //! Port of the fix list from innocenat/kindle-epub-fix (UNLICENSE public
-//! domain), a browser tool that rewrites EPUBs so Amazon's Send-to-Kindle
-//! service accepts them without mangling encoding or breaking internal
-//! links. Reference: https://github.com/innocenat/kindle-epub-fix
+//! domain), a browser tool for EPUB compatibility repairs.
+//! Reference: https://github.com/innocenat/kindle-epub-fix
 //!
 //! The fixes this module applies, all structural and content-preserving:
 //!
 //! 1. `fixEncoding`     - prepend `<?xml version="1.0" encoding="utf-8"?>`
-//!    to any XHTML/HTML file that is missing an XML declaration. Amazon's
-//!    legacy ingest assumes ISO-8859-1 when no encoding is declared, which
-//!    corrupts any non-ASCII character.
+//!    to any XHTML/HTML file that is missing an XML declaration. Existing
+//!    declarations are preserved, including those without the optional
+//!    encoding attribute. Ingest behavior can vary by route and service version.
 //! 2. `fixBodyIdLink`   - when a `<body>` element has an `id`, rewrite every
 //!    `filename#body-id` reference elsewhere in the EPUB to just `filename`,
 //!    because Kindle silently drops fragments that point into a body tag.
@@ -118,7 +117,7 @@ pub enum Fix {
     },
 
     /// Injected a `<dc:language>` element into the OPF because it was
-    /// missing. Kindle requires a language tag to pick fonts and hyphenation.
+    /// missing. EPUB requires language metadata.
     AddedLanguageTag {
         file: String,
         lang: String,
@@ -501,9 +500,8 @@ fn basename(name: &str) -> &str {
 // --- Fix 1: XML declaration ------------------------------------------------
 
 /// Prepend `<?xml version="1.0" encoding="utf-8"?>` to any XHTML/HTML file
-/// that does not start with an XML declaration. Matches the regex from the
-/// reference implementation: leading whitespace trimmed, then
-/// `<?xml version="X.Y" encoding="CHARSET"?>` expected.
+/// that does not start with an XML declaration. Preserve existing declarations;
+/// XML permits them to omit the encoding attribute.
 fn fix_encoding(text_files: &mut BTreeMap<String, String>, fixes: &mut Vec<Fix>) {
     const DECL: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>";
 
@@ -529,28 +527,15 @@ fn fix_encoding(text_files: &mut BTreeMap<String, String>, fixes: &mut Vec<Fix>)
     }
 }
 
-/// True if the given text starts with an XML declaration. We implement this
-/// by scanning characters rather than compiling a regex, to avoid dragging
-/// in a regex dependency for one call and to make the matching rules
-/// obvious.
+/// Detect an existing XML declaration without validating its attributes.
+/// Require whitespace after `xml` so `xml-stylesheet` stays a processing
+/// instruction. Retain the existing case-insensitive tolerance.
 fn has_xml_declaration(s: &str) -> bool {
-    // Expected prefix pattern (case-insensitive):
-    //   <?xml<WS>+version=<QUOTE><DIGITS.DIGITS><QUOTE><WS>+
-    //         encoding=<QUOTE><CHARSET><QUOTE>.*?\?>
     let bytes = s.as_bytes();
-    if bytes.len() < 6 {
-        return false;
-    }
-    if !s.to_ascii_lowercase().starts_with("<?xml") {
-        return false;
-    }
-    // Must end the declaration with ?>
-    let end = match s.find("?>") {
-        Some(i) => i,
-        None => return false,
-    };
-    let head = &s[..end].to_ascii_lowercase();
-    head.contains("version=") && head.contains("encoding=")
+    bytes.len() >= 6
+        && bytes[..5].eq_ignore_ascii_case(b"<?xml")
+        && matches!(bytes[5], b' ' | b'\t' | b'\r' | b'\n')
+        && s[6..].contains("?>")
 }
 
 // --- Fix 2: body-id link rewriting -----------------------------------------
@@ -1105,9 +1090,94 @@ mod tests {
     }
 
     #[test]
+    fn fix_encoding_preserves_declaration_without_encoding() {
+        for (case, declaration) in [
+            ("version_only", "<?xml version=\"1.0\"?>"),
+            ("single_quotes", "<?xml version='1.0'?>"),
+            ("standalone", "<?xml version=\"1.0\" standalone=\"yes\"?>"),
+            ("whitespace", "<?xml version = '1.0'\nstandalone = 'no' ?>"),
+        ] {
+            let chapter = format!(
+                "{declaration}\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>μῆνιν</p></body></html>"
+            );
+            roxmltree::Document::parse(&chapter).expect("input must be well-formed XML");
+            let epub = build_epub(&[
+                minimal_container(),
+                // Force an archive rewrite by repairing unrelated metadata.
+                ("OEBPS/content.opf", &minimal_opf(false)),
+                ("OEBPS/ch1.xhtml", chapter.as_bytes()),
+            ]);
+            let input = write_tmp(&format!("enc_{case}_in.epub"), &epub);
+            let output = write_tmp(&format!("enc_{case}_out.epub"), b"");
+            let output2 = write_tmp(&format!("enc_{case}_out2.epub"), b"");
+
+            let report = repair_epub(&input, &output).unwrap();
+            let repaired = read_epub_entry(&output, "OEBPS/ch1.xhtml").unwrap();
+            let document = roxmltree::Document::parse(&repaired)
+                .expect("repair must not add a second XML declaration");
+            assert_eq!(
+                document
+                    .descendants()
+                    .find(|node| node.has_tag_name(("http://www.w3.org/1999/xhtml", "p")))
+                    .unwrap()
+                    .text(),
+                Some("μῆνιν")
+            );
+            assert_eq!(repaired, chapter, "chapter must remain byte-identical");
+            assert_eq!(report.fixes_applied.len(), 1);
+            assert!(matches!(
+                report.fixes_applied[0],
+                Fix::AddedLanguageTag { .. }
+            ));
+
+            let report2 = repair_epub(&output, &output2).unwrap();
+            assert!(!report2.any_fixes());
+            assert_eq!(
+                read_epub_entry(&output2, "OEBPS/ch1.xhtml").unwrap(),
+                repaired,
+                "a second repair must leave the chapter unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn fix_encoding_adds_declaration_before_stylesheet_instruction() {
+        let chapter = "<?xml-stylesheet type=\"text/xsl\" href=\"style.xsl\" version=\"1.0\" encoding=\"utf-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>μῆνιν</p></body></html>";
+        roxmltree::Document::parse(chapter).expect("input must be well-formed XML");
+        let epub = build_epub(&[
+            minimal_container(),
+            ("OEBPS/content.opf", &minimal_opf(true)),
+            ("OEBPS/ch1.xhtml", chapter.as_bytes()),
+        ]);
+        let input = write_tmp("enc_stylesheet_in.epub", &epub);
+        let output = write_tmp("enc_stylesheet_out.epub", b"");
+        let output2 = write_tmp("enc_stylesheet_out2.epub", b"");
+
+        let report = repair_epub(&input, &output).unwrap();
+        assert_eq!(report.fixes_applied.len(), 1);
+        assert!(matches!(
+            &report.fixes_applied[0],
+            Fix::AddedXmlDeclaration { file } if file == "OEBPS/ch1.xhtml"
+        ));
+        let repaired = read_epub_entry(&output, "OEBPS/ch1.xhtml").unwrap();
+        roxmltree::Document::parse(&repaired).expect("repaired chapter must be well-formed XML");
+        assert_eq!(
+            repaired,
+            format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n{chapter}")
+        );
+
+        let report2 = repair_epub(&output, &output2).unwrap();
+        assert!(!report2.any_fixes());
+        assert_eq!(
+            read_epub_entry(&output2, "OEBPS/ch1.xhtml").unwrap(),
+            repaired
+        );
+    }
+
+    #[test]
     fn fix_encoding_uppercase_declaration_is_recognized() {
-        // Declarations with upper-case XML are also valid and must not be
-        // re-prepended.
+        // Keep the existing tolerance for upper-case XML rather than
+        // prepending another declaration.
         let ch1 = br#"<?XML version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><body><p>x</p></body></html>"#;
         let epub = build_epub(&[
@@ -1625,9 +1695,19 @@ mod tests {
     }
 
     #[test]
-    fn has_xml_declaration_rejects_missing_encoding() {
-        // The reference regex requires both version and encoding.
-        assert!(!has_xml_declaration("<?xml version=\"1.0\"?>"));
+    fn has_xml_declaration_accepts_missing_encoding() {
+        // XML 1.0 makes the encoding attribute optional.
+        assert!(has_xml_declaration("<?xml version=\"1.0\"?>"));
+    }
+
+    #[test]
+    fn has_xml_declaration_rejects_stylesheet_instruction() {
+        assert!(!has_xml_declaration(
+            "<?xml-stylesheet type=\"text/css\" href=\"style.css\"?>"
+        ));
+        assert!(!has_xml_declaration(
+            "<?xml-stylesheet version=\"1.0\" encoding=\"utf-8\"?>"
+        ));
     }
 
     #[test]

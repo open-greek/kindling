@@ -397,12 +397,14 @@ kindling-cli repair input.epub --dry-run          # scan without writing
 kindling-cli repair input.epub --report-json      # full report as JSON on stdout
 ```
 
-`kindling repair` runs a structural repair pass on an EPUB that fixes a small set of issues Amazon's Send-to-Kindle pipeline is unusually strict about. It is a Rust port of [`innocenat/kindle-epub-fix`](https://github.com/innocenat/kindle-epub-fix) (public domain), and applies the same four fixes the reference does:
+`kindling repair` runs a structural repair pass on an EPUB. It is a Rust port of [`innocenat/kindle-epub-fix`](https://github.com/innocenat/kindle-epub-fix) (public domain), with four compatibility fixes:
 
-1. **Missing XML declaration**: prepend `<?xml version="1.0" encoding="utf-8"?>` to any XHTML/HTML file that lacks one. Send-to-Kindle otherwise assumes ISO-8859-1 and corrupts non-ASCII characters.
+1. **Missing XML declaration**: prepend `<?xml version="1.0" encoding="utf-8"?>` to any XHTML/HTML file that lacks one, making its UTF-8 encoding explicit. Existing declarations are preserved, including `<?xml version="1.0"?>`, since [XML makes the encoding attribute optional](https://www.w3.org/TR/xml/#sec-prolog-dtd).
 2. **Body-id hyperlinks**: rewrite `filename#body-id` references to just `filename`, because Kindle silently drops fragments that point at a `<body>` tag, breaking TOC entries.
-3. **Missing `dc:language`**: inject a fallback `en` into OPFs that have no `<dc:language>`, and warn when an existing language is outside Amazon's allowed list.
+3. **Missing `dc:language`**: inject a fallback `en` into OPFs that have no `<dc:language>`, and warn when an existing language is outside Amazon's allowed list. Language remains required EPUB metadata. Review the English fallback and set the book's actual language when needed.
 4. **Stray `<img>`**: delete `<img>` tags with no `src` attribute, which otherwise show up as broken image placeholders on Kindle.
+
+[Emil's 9 December 2026 test](https://github.com/sjoblom/kindle-e999-study) emailed 14 EPUBs to one Kindle on one Amazon account. UTF-8 files without an XML declaration, including one also lacking a charset meta tag, arrived with accents intact. Files with missing `dc:language` or the value `und` also arrived. Only the file whose manifest and spine named a chapter missing from the ZIP bounced with E999. A file declared as UTF-8 but encoded in Windows-1252 arrived with replacement characters. These results cover that email-route test; the web uploader and desktop or mobile apps were not tested, and Amazon may change its conversion service.
 
 The pass is byte-stable on clean input: if no fixes are needed, the output is a `fs::copy` of the input with identical bytes, so content-hash-based book identity stays the same. It is idempotent: running it twice produces the same result as running it once. DRM-protected EPUBs (`META-INF/encryption.xml` or `META-INF/rights.xml`) are rejected with exit code 1 and not touched; no DRM removal code is linked or referenced.
 

@@ -49,6 +49,9 @@ crossbeam-epoch = "0.9.20"
 # build; integration tests are separate crates and cannot borrow it otherwise.
 image = "0.25"
 
+# Strict XML parsing catches duplicate declarations in repair regressions.
+roxmltree = "0.21"
+
 [profile.release]
 opt-level = 3
 lto = true
