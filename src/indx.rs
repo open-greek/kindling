@@ -13,6 +13,10 @@ use crate::vwi::encode_vwi_inv;
 
 const INDX_HEADER_LENGTH: usize = 192;
 const MAX_INDX_DATA_SIZE: usize = 64000;
+/// Hard ceiling for an INDX data record (header + entries + IDXT offsets),
+/// kept below 65,536 so 16-bit IDXT offsets never wrap when extending a leaf
+/// to keep identical labels together.
+const MAX_INDX_RECORD_SIZE: usize = 65500;
 
 /// ORDT/SPL sort tables extracted from kindlegen Greek dictionary output.
 /// Embedded as static data (3906 bytes).
@@ -270,8 +274,16 @@ pub fn build_orth_indx(
         }
 
         let entry_overhead = entry_bytes.len() + 2;
+        // Keep identical labels in the same leaf record so binary search finds
+        // all entries for a label in one leaf, without exceeding the 16-bit
+        // IDXT offset limit.
+        let same_label_fits = term.label_bytes == prev_label_bytes
+            && INDX_HEADER_LENGTH + current_data_size + entry_overhead < MAX_INDX_RECORD_SIZE;
 
-        if current_data_size + entry_overhead > MAX_INDX_DATA_SIZE && !current_entries.is_empty() {
+        if current_data_size + entry_overhead > MAX_INDX_DATA_SIZE
+            && !current_entries.is_empty()
+            && !same_label_fits
+        {
             let rec = build_indx_data_record(&current_entries);
             data_records.push(rec);
             last_labels.push(prev_label_bytes.clone());
@@ -1063,5 +1075,54 @@ mod tests {
             routing.iter().all(|(l, _)| !l.is_empty()),
             "routing labels present"
         );
+    }
+
+    #[test]
+    fn duplicate_labels_stay_in_one_leaf_past_chunk_threshold() {
+        let mut terms: Vec<LookupTerm> = Vec::with_capacity(6000);
+        for i in 0..3000usize {
+            let label = format!("term{:08}", i);
+            let label_bytes = encode_indx_label(&label);
+            for dup in 0..2usize {
+                let ord = i * 2 + dup;
+                terms.push(LookupTerm {
+                    label_bytes: label_bytes.clone(),
+                    label: label.clone(),
+                    start_pos: ord * 4,
+                    text_len: 3,
+                    headword_display_len: 3,
+                    source_ordinal: ord,
+                });
+            }
+        }
+        let chars: HashSet<char> = "abcdefghijklmnopqrstuvwxyz0123456789".chars().collect();
+        let recs = build_orth_indx(&terms, &chars, false, 9, None);
+        let n = rd32(&recs[0], 24) as usize;
+        assert!(n >= 2, "expected a multi-leaf build, got {n} leaves");
+
+        let mut prev_last: Option<Vec<u8>> = None;
+        for k in 0..n {
+            let d = &recs[1 + k];
+            assert!(d.len() < 65536, "leaf {k} exceeded 64 KiB: {}", d.len());
+            let idxt = rd32(d, 20) as usize;
+            let count = rd32(d, 24) as usize;
+            let offsets: Vec<u16> = (0..count)
+                .map(|j| u16::from_be_bytes([d[idxt + 4 + 2 * j], d[idxt + 5 + 2 * j]]))
+                .collect();
+            assert!(
+                offsets.windows(2).all(|w| w[0] < w[1]),
+                "leaf {k} IDXT wrapped"
+            );
+            let label_at = |off: u16| {
+                let off = usize::from(off);
+                let len = usize::from(d[off]);
+                d[off + 1..off + 1 + len].to_vec()
+            };
+            let first = label_at(offsets[0]);
+            if let Some(pl) = &prev_last {
+                assert_ne!(pl, &first, "duplicate label split before leaf {k}");
+            }
+            prev_last = Some(label_at(*offsets.last().unwrap()));
+        }
     }
 }

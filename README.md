@@ -114,6 +114,7 @@ The examples below assume `kindling-cli` is on your PATH (see [Installation](#in
 kindling-cli build input.opf -o output.mobi
 kindling-cli build input.opf -o output.mobi --no-compress    # skip compression for fast dev builds
 kindling-cli build input.opf -o output.mobi --headwords-only  # index headwords only (no inflections)
+kindling-cli build input.opf -o output.mobi --multi-entry     # keep multiple entries sharing the same lookup label
 kindling-cli build input.opf -o output.mobi --no-kindle-limits  # skip the 30 MB section split
 kindling-cli build input.opf -o output.mobi --no-validate     # skip KDP pre-flight validation
 kindling-cli build input.opf -o output.mobi --fold-accents    # plain UTF-16 labels with the kindlegen-derived ORDT/SPL blob (see below)
@@ -549,6 +550,8 @@ Looking up any form on the Kindle finds the correct dictionary entry.
 This means kindling writes **no separate inflection index**, and the inflection index field in the MOBI header (offset 28) is `0xFFFFFFFF`. kindlegen writes one and puts the `<idx:infl>` rules in it; kindling reaches the same place by the flatter route above. That field is the first thing anyone notices when comparing a kindling dictionary against a kindlegen one, and its absence looks like the reason inflected lookup would fail, so it is worth being explicit: it is not. `--headwords-only` is the flag that actually drops inflected forms from the index, and it is off by default.
 
 *kindlegen* takes a different approach: a separate inflection INDX with compressed string transformation rules that map inflected forms back to headwords. This encoding is undocumented, limited to [255 inflections per entry](https://ebooks.stackexchange.com/questions/8461/kindlegen-dictionary-creation) (uint8 overflow), and adds complexity without benefit. Kindling has no per-entry limit.
+
+By default, duplicate lookup labels are deduplicated so each label points to one entry. Pass `--multi-entry` to keep distinct `(label, entry)` targets in the orth index so Kindles can present their native multi-entry picker: exact `<idx:orth>` headwords are ordered before `<idx:iform>` inflections, ties preserve HTML document order, and identical labels are kept together in the same INDX leaf record while they fit below the 16-bit `IDXT` limit.
 
 ## MOBI Format
 

@@ -48,6 +48,12 @@ enum Commands {
         #[arg(long)]
         headwords_only: bool,
 
+        /// Keep multiple target entries that share the same lookup label
+        /// (duplicate headwords or shared inflections) in the orth index.
+        /// No effect on book builds.
+        #[arg(long)]
+        multi_entry: bool,
+
         /// Skip embedding the EPUB source in the MOBI (saves space, breaks Kindle Previewer)
         #[arg(long)]
         no_embed_source: bool,
@@ -890,6 +896,7 @@ fn do_build(
     output_path: &Path,
     no_compress: bool,
     headwords_only: bool,
+    multi_entry: bool,
     embed_source: bool,
     include_cmet: bool,
     no_hd_images: bool,
@@ -1007,7 +1014,7 @@ fn do_build(
     }
 
     let result = match extracted.as_ref() {
-        Some(e) => mobi::build_mobi_from_extracted_with_fonts(
+        Some(e) => mobi::build_mobi_from_extracted_with_multi_entry(
             e,
             output_path,
             no_compress,
@@ -1025,6 +1032,7 @@ fn do_build(
             fold_accents,
             force_user_fonts,
             injection.as_ref(),
+            multi_entry,
         ),
         None => mobi::build_mobi(
             &opf_path,
@@ -1120,6 +1128,7 @@ fn main() {
             &output_path,
             false,
             false,
+            false,
             true,
             false,
             false,
@@ -1144,6 +1153,7 @@ fn main() {
                 output,
                 no_compress,
                 headwords_only,
+                multi_entry,
                 no_embed_source,
                 include_cmet,
                 no_hd_images,
@@ -1234,6 +1244,7 @@ fn main() {
                     &output_path,
                     no_compress,
                     headwords_only,
+                    multi_entry,
                     !no_embed_source,
                     include_cmet,
                     no_hd_images,
