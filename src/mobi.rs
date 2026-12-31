@@ -478,6 +478,19 @@ fn build_dictionary_mobi(
         &pending_links,
     );
 
+    // Release intermediate HTML assembly buffers no longer needed after link resolution.
+    drop(entry_needles);
+    drop(entry_gap_texts);
+    drop(entry_gaps);
+    drop(tail_gaps);
+    drop(tail_gap_files);
+    drop(entry_files);
+    drop(pending_links);
+    drop(files_with_entries);
+    for entry in &mut all_entries {
+        entry.html_content = String::new();
+    }
+
     let kf7_ncx_entries = build_dictionary_ncx_entries(&dictionary_nav_points, &text_content);
     if !dictionary_nav_points.is_empty() && kf7_ncx_entries.is_empty() {
         eprintln!("Dictionary NCX: no navigation targets resolved; writing no NCX index");
@@ -622,6 +635,21 @@ fn build_dictionary_mobi(
         None
     };
 
+    // A huffdic text also needs its per-record lengths in a DATP record, from
+    // the same chunking the encoder compressed (issue #49). Compute it before
+    // `text_content` is dropped below.
+    let datp_record: Option<Vec<u8>> = huffdic_encoded.as_ref().map(|e| {
+        let chunk = compute_chunk_size(text_content.len());
+        let lengths: Vec<usize> = split_on_utf8_boundaries(&text_content, chunk)
+            .iter()
+            .map(|&(start, end)| end - start)
+            .collect();
+        debug_assert_eq!(lengths.len(), e.records.len());
+        huffdic_datp(&lengths)
+    });
+    let num_datp = usize::from(datp_record.is_some());
+    drop(huffdic_encoded);
+
     // Build the lookup terms.
     //
     // Every inflected form goes into the orth INDX as its own entry, pointing
@@ -650,13 +678,19 @@ fn build_dictionary_mobi(
 
     eprintln!("Building INDX records...");
     let mut headword_chars_for_indx: HashSet<char> = HashSet::new();
+    let mut headword_chars: HashSet<u32> = HashSet::new();
     for entry in &all_entries {
         for c in entry.headword.chars() {
+            headword_chars.insert(c as u32);
             if c as u32 > 0x7F {
                 headword_chars_for_indx.insert(c);
             }
         }
     }
+    // Release entry metadata and the uncompressed HTML blob before INDX encoding.
+    drop(all_entries);
+    drop(entry_positions);
+    drop(text_content);
     // INDX header language: Windows primary language ID of the dictionary
     // input language (8 = Greek, 9 = English, 17 = Japanese), matching
     // kindlegen. The firmware reads this when deciding how to drive
@@ -675,6 +709,8 @@ fn build_dictionary_mobi(
         index_language,
         gen_ordt.as_ref(),
     );
+    drop(lookup_terms);
+    drop(gen_ordt);
     eprintln!("  Orth INDX: {} records", indx_records.len());
     let (kf7_ncx_records, kf7_ncx_cncx_records) = crate::kf8::build_kf7_ncx_indx(&kf7_ncx_entries);
     if !kf7_ncx_records.is_empty() {
@@ -707,19 +743,6 @@ fn build_dictionary_mobi(
     };
     let num_optional =
         srcs_record.as_ref().map_or(0, |_| 1) + cmet_record.as_ref().map_or(0, |_| 1);
-
-    // A huffdic text also needs its per-record lengths in a DATP record, from
-    // the same chunking the encoder compressed (issue #49).
-    let datp_record: Option<Vec<u8>> = huffdic_encoded.as_ref().map(|e| {
-        let chunk = compute_chunk_size(text_content.len());
-        let lengths: Vec<usize> = split_on_utf8_boundaries(&text_content, chunk)
-            .iter()
-            .map(|&(start, end)| end - start)
-            .collect();
-        debug_assert_eq!(lengths.len(), e.records.len());
-        huffdic_datp(&lengths)
-    });
-    let num_datp = usize::from(datp_record.is_some());
 
     // Calculate record indices
     // Layout: record0 | text | [HUFF + CDICs] | image records | orth_INDX |
@@ -765,14 +788,6 @@ fn build_dictionary_mobi(
         + num_datp
         + 3
         + num_optional;
-
-    // Collect unique headword characters for fontsignature
-    let mut headword_chars: HashSet<u32> = HashSet::new();
-    for entry in &all_entries {
-        for c in entry.headword.chars() {
-            headword_chars.insert(c as u32);
-        }
-    }
 
     // Build record 0
     let record0 = build_record0(
@@ -5850,7 +5865,6 @@ fn build_lookup_terms_inner(
     }
 
     let mut terms: HashMap<String, TermTargets> = HashMap::new();
-    let mut headwords: HashSet<String> = HashSet::new();
     let track_hw_display_lens = multi_entry && !headwords_only;
     let mut hw_display_lens: Vec<usize> = Vec::with_capacity(if track_hw_display_lens {
         entries.len()
@@ -5899,7 +5913,6 @@ fn build_lookup_terms_inner(
             }
             terms.insert(hw.clone(), TermTargets::One(true, target));
         }
-        headwords.insert(hw.clone());
     }
 
     if !headwords_only {
@@ -6335,22 +6348,20 @@ fn build_lookup_terms_inner(
         None
     };
 
-    let mut label_bytes_map: HashMap<String, Vec<u8>> = HashMap::new();
-    for label in terms.keys() {
-        let bytes = match &gen_ordt {
-            Some(tables) => tables.encode_label(label),
-            // Plain UTF-16 labels are stored as the exact table stores them
-            // (see `ordt::encode_plain_label`).
-            None => crate::ordt::encode_plain_label(label),
-        };
-        label_bytes_map.insert(label.clone(), bytes);
-    }
+    drop(ordered_labels);
 
-    if multi_entry {
+    type EncodedTerm = (String, Vec<u8>, TermTargets);
+    let encode_label = |label: &str| match &gen_ordt {
+        Some(tables) => tables.encode_label(label),
+        // Plain UTF-16 labels are stored as the exact table stores them
+        // (see `ordt::encode_plain_label`).
+        None => crate::ordt::encode_plain_label(label),
+    };
+    let items: Vec<EncodedTerm> = if multi_entry {
         let mut by_bytes: HashMap<Vec<u8>, (String, TermTargets)> =
             HashMap::with_capacity(terms.len());
-        for (label, targets) in terms.drain() {
-            let bytes = label_bytes_map.remove(&label).unwrap();
+        for (label, targets) in terms {
+            let bytes = encode_label(&label);
             match by_bytes.entry(bytes) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     slot.insert((label, targets));
@@ -6369,31 +6380,39 @@ fn build_lookup_terms_inner(
                 }
             }
         }
-        for (bytes, (label, targets)) in by_bytes {
-            label_bytes_map.insert(label.clone(), bytes);
-            terms.insert(label, targets);
-        }
-        total_terms = terms.values().map(TermTargets::len).sum();
-    }
+        total_terms = by_bytes.values().map(|(_, t)| t.len()).sum();
+        by_bytes
+            .into_iter()
+            .map(|(bytes, (label, targets))| (label, bytes, targets))
+            .collect()
+    } else {
+        terms
+            .into_iter()
+            .map(|(label, targets)| {
+                let bytes = encode_label(&label);
+                (label, bytes, targets)
+            })
+            .collect()
+    };
 
-    let mut sorted_labels: Vec<String> = terms.keys().cloned().collect();
-    match &gen_ordt {
+    use rayon::prelude::*;
+    let sorted_items: Vec<EncodedTerm> = match &gen_ordt {
         Some(tables) if generated => {
             // Sort by ORDT collation key (the order Kindle's lookup
             // expects); ties broken by encoded bytes, then by the label text
             // for labels cut to the same bytes, so every build writes one
             // order. Equal keys are fine on-device: the firmware scans
             // equal-weight ranges.
-            let sort_keys: HashMap<&String, Vec<u32>> = label_bytes_map
-                .iter()
-                .map(|(label, bytes)| (label, tables.sort_key(bytes)))
+            let mut keyed: Vec<(Vec<u32>, EncodedTerm)> = items
+                .into_par_iter()
+                .map(|item| (tables.sort_key(&item.1), item))
                 .collect();
-            sorted_labels.sort_by(|a, b| {
-                sort_keys[a]
-                    .cmp(&sort_keys[b])
-                    .then_with(|| label_bytes_map[a].cmp(&label_bytes_map[b]))
-                    .then_with(|| a.cmp(b))
+            keyed.par_sort_unstable_by(|(ka, a), (kb, b)| {
+                ka.cmp(kb)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.0.cmp(&b.0))
             });
+            keyed.into_iter().map(|(_, item)| item).collect()
         }
         _ => {
             // Every other dictionary, whether its labels are exact-table
@@ -6471,9 +6490,11 @@ fn build_lookup_terms_inner(
             // Danish (0x06) and German (0x07).
             let case_compared = matches!(language, 0x06 | 0x07);
             let danish = language == 0x06;
-            let orders: HashMap<&String, Order> = label_bytes_map
-                .iter()
-                .map(|(label, bytes)| {
+            let mut keyed: Vec<(Order, EncodedTerm)> = items
+                .into_par_iter()
+                .map(|item| {
+                    let label = &item.0;
+                    let bytes = &item.1;
                     let stored = &bytes[..bytes.len().min(indx::MAX_INDX_LABEL_BYTES)];
                     let units: Vec<u16> = match &gen_ordt {
                         Some(tables) => tables.stored_units(stored),
@@ -6512,11 +6533,10 @@ fn build_lookup_terms_inner(
                         skipped: crate::ordt::skipped_units(&units),
                         pairs: crate::ordt::one_letter_pair_count(label),
                     };
-                    (label, order)
+                    (order, item)
                 })
                 .collect();
-            sorted_labels.sort_by(|a, b| {
-                let (oa, ob) = (&orders[a], &orders[b]);
+            keyed.par_sort_unstable_by(|(oa, a), (ob, b)| {
                 oa.key
                     .cmp(&ob.key)
                     .then_with(|| ob.rewritten.cmp(&oa.rewritten))
@@ -6526,16 +6546,15 @@ fn build_lookup_terms_inner(
                     .then_with(|| oa.skipped.len().cmp(&ob.skipped.len()))
                     .then_with(|| oa.pairs.cmp(&ob.pairs))
                     .then_with(|| oa.skipped.cmp(&ob.skipped))
-                    .then_with(|| label_bytes_map[a].cmp(&label_bytes_map[b]))
-                    .then_with(|| a.cmp(b))
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.0.cmp(&b.0))
             });
+            keyed.into_iter().map(|(_, item)| item).collect()
         }
-    }
+    };
 
     let mut lookup_terms = Vec::with_capacity(total_terms);
-    for label in sorted_labels {
-        let bytes = label_bytes_map.remove(&label).unwrap();
-        let targets = terms.remove(&label).unwrap();
+    for (label, bytes, targets) in sorted_items {
         match targets {
             TermTargets::One(_, (start_pos, text_len, headword_display_len, source_ordinal)) => {
                 lookup_terms.push(LookupTerm {
