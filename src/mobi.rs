@@ -5765,14 +5765,29 @@ fn build_lookup_terms_inner(
         fn push_unique(&mut self, is_headword: bool, target: TermTarget) {
             match self {
                 Self::One(hw, first) => {
-                    if first.3 != target.3 {
+                    if first.3 == target.3 {
+                        *hw |= is_headword;
+                    } else {
                         let prev = (*hw, *first);
                         *self = Self::Many(vec![prev, (is_headword, target)]);
                     }
                 }
                 Self::Many(list) => {
-                    if !list.iter().any(|(_, t)| t.3 == target.3) {
+                    if let Some((hw, _)) = list.iter_mut().find(|(_, t)| t.3 == target.3) {
+                        *hw |= is_headword;
+                    } else {
                         list.push((is_headword, target));
+                    }
+                }
+            }
+        }
+
+        fn extend_unique(&mut self, other: &Self, preserve_headword: bool) {
+            match other {
+                Self::One(hw, target) => self.push_unique(*hw && preserve_headword, *target),
+                Self::Many(list) => {
+                    for &(hw, target) in list {
+                        self.push_unique(hw && preserve_headword, target);
                     }
                 }
             }
@@ -5806,12 +5821,31 @@ fn build_lookup_terms_inner(
                 Self::Many(list) => list.len(),
             }
         }
+    }
 
-        fn as_alias(&self) -> Self {
-            match self {
-                Self::One(_, t) => Self::One(false, *t),
-                Self::Many(list) => Self::Many(list.iter().map(|&(_, t)| (false, t)).collect()),
+    fn insert_alias(
+        terms: &mut HashMap<String, TermTargets>,
+        ordered_labels: &mut Vec<String>,
+        created_in_pass: &mut HashSet<String>,
+        alias: String,
+        target: &TermTargets,
+        multi_entry: bool,
+    ) -> bool {
+        match terms.entry(alias) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                ordered_labels.push(slot.key().clone());
+                if multi_entry {
+                    created_in_pass.insert(slot.key().clone());
+                }
+                slot.insert(target.clone());
+                true
             }
+            std::collections::hash_map::Entry::Occupied(mut slot) if multi_entry => {
+                let preserve_hw = created_in_pass.contains(slot.key());
+                slot.get_mut().extend_unique(target, preserve_hw);
+                false
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
         }
     }
 
@@ -5938,6 +5972,7 @@ fn build_lookup_terms_inner(
             }
         };
         let mut added = 0usize;
+        let mut created_in_pass: HashSet<String> = HashSet::new();
         let snapshot: Vec<String> = ordered_labels.clone();
         for label in snapshot {
             let target = terms[&label].clone();
@@ -5950,9 +5985,16 @@ fn build_lookup_terms_inner(
                 vec![stripped, lowered, lowered_stripped]
             };
             for alias in aliases {
-                if alias != label && !terms.contains_key(&alias) {
-                    ordered_labels.push(alias.clone());
-                    terms.insert(alias, target.clone());
+                if alias != label
+                    && insert_alias(
+                        &mut terms,
+                        &mut ordered_labels,
+                        &mut created_in_pass,
+                        alias,
+                        &target,
+                        multi_entry,
+                    )
+                {
                     added += 1;
                 }
             }
@@ -5974,13 +6016,22 @@ fn build_lookup_terms_inner(
     // so a source that already ships both forms just dedupes.
     {
         let mut added = 0usize;
+        let mut created_in_pass: HashSet<String> = HashSet::new();
         let snapshot: Vec<String> = ordered_labels.clone();
         for label in snapshot {
             let alias = normalize_exotic_spaces(&label);
-            if alias != label && !alias.trim().is_empty() && !terms.contains_key(&alias) {
-                let target = terms[&label].clone();
-                ordered_labels.push(alias.clone());
-                terms.insert(alias, target);
+            if alias == label || alias.trim().is_empty() {
+                continue;
+            }
+            let target = terms[&label].clone();
+            if insert_alias(
+                &mut terms,
+                &mut ordered_labels,
+                &mut created_in_pass,
+                alias,
+                &target,
+                multi_entry,
+            ) {
                 added += 1;
             }
         }
@@ -6013,13 +6064,19 @@ fn build_lookup_terms_inner(
     if !generated {
         let romanian = locale_code(dict_lang) & 0xFF == 0x18;
         let mut added = 0usize;
+        let mut created_in_pass: HashSet<String> = HashSet::new();
         let snapshot: Vec<String> = ordered_labels.clone();
         for label in snapshot {
             let target = terms[&label].clone();
             for alias in romanian_letter_aliases(&label, romanian) {
-                if let std::collections::hash_map::Entry::Vacant(slot) = terms.entry(alias) {
-                    ordered_labels.push(slot.key().clone());
-                    slot.insert(target.clone());
+                if insert_alias(
+                    &mut terms,
+                    &mut ordered_labels,
+                    &mut created_in_pass,
+                    alias,
+                    &target,
+                    multi_entry,
+                ) {
                     added += 1;
                 }
             }
@@ -6089,12 +6146,7 @@ fn build_lookup_terms_inner(
                     }
                     let key = key_of(&spelling.text);
                     if !key.is_empty() && key != *label_key.get_or_insert_with(|| key_of(label)) {
-                        out.push((
-                            spelling.text,
-                            key,
-                            spelling.kindle4_only,
-                            targets.as_alias(),
-                        ));
+                        out.push((spelling.text, key, spelling.kindle4_only, targets.clone()));
                     }
                 }
                 out
@@ -6200,7 +6252,7 @@ fn build_lookup_terms_inner(
         }
     }
 
-    let total_terms: usize = terms.values().map(TermTargets::len).sum();
+    let mut total_terms: usize = terms.values().map(TermTargets::len).sum();
     if multi_entry {
         eprintln!(
             "Encoding {} lookup terms ({} unique labels)...",
@@ -6291,6 +6343,36 @@ fn build_lookup_terms_inner(
             None => crate::ordt::encode_plain_label(label),
         };
         label_bytes_map.insert(label.clone(), bytes);
+    }
+
+    if multi_entry {
+        let mut by_bytes: HashMap<Vec<u8>, (String, TermTargets)> =
+            HashMap::with_capacity(terms.len());
+        for (label, targets) in terms.drain() {
+            let bytes = label_bytes_map.remove(&label).unwrap();
+            match by_bytes.entry(bytes) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((label, targets));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let (existing_label, existing_targets) = slot.get_mut();
+                    existing_targets.extend_unique(&targets, true);
+                    if (crate::ordt::one_letter_pair_count(&label), label.as_str())
+                        < (
+                            crate::ordt::one_letter_pair_count(existing_label),
+                            existing_label.as_str(),
+                        )
+                    {
+                        *existing_label = label;
+                    }
+                }
+            }
+        }
+        for (bytes, (label, targets)) in by_bytes {
+            label_bytes_map.insert(label.clone(), bytes);
+            terms.insert(label, targets);
+        }
+        total_terms = terms.values().map(TermTargets::len).sum();
     }
 
     let mut sorted_labels: Vec<String> = terms.keys().cloned().collect();
@@ -6603,15 +6685,11 @@ mod punctuated_label_order_tests {
             inflections: infls.iter().map(|s| s.to_string()).collect(),
             html_content: String::new(),
         };
-        let entries = vec![
-            with_infls("tulla", &["tulen", "tulen", "tuli"]),
-            with_infls("tuli", &["tuli", "tulen"]),
-            entry("mieli"),
-            entry("mieli"),
-            entry("COVID-19"),
-            entry("COVID-19"),
-        ];
-        let positions: Vec<(usize, usize)> = (0..entries.len()).map(|i| (i * 100, 50)).collect();
+        let run = |entries: &[DictionaryEntry], lang: &str, multi: bool, strict: bool| {
+            let positions: Vec<(usize, usize)> =
+                (0..entries.len()).map(|i| (i * 100, 50)).collect();
+            build_lookup_terms_inner(entries, &positions, b"", false, multi, lang, strict, false)
+        };
         let ordinals_of = |terms: &[LookupTerm], label: &str| -> Vec<usize> {
             terms
                 .iter()
@@ -6620,18 +6698,70 @@ mod punctuated_label_order_tests {
                 .collect()
         };
 
-        let (default_terms, _) =
-            build_lookup_terms_inner(&entries, &positions, b"", false, false, "fi", false, false);
+        let entries = vec![
+            with_infls("tulla", &["tulen", "tulen", "tuli"]),
+            with_infls("tuli", &["tuli", "tulen"]),
+            entry("mieli"),
+            entry("mieli"),
+            with_infls("coronavirus", &["COVID-19"]),
+            entry("COVID-19"),
+            entry("MP3"),
+            entry("MP4"),
+        ];
+        let (default_terms, _) = run(&entries, "fi", false, false);
         for label in ["tuli", "tulen", "mieli"] {
             assert_eq!(ordinals_of(&default_terms, label).len(), 1, "{label}");
         }
-
-        let (multi_terms, _) =
-            build_lookup_terms_inner(&entries, &positions, b"", false, true, "fi", false, false);
+        let (multi_terms, _) = run(&entries, "fi", true, false);
         assert_eq!(ordinals_of(&multi_terms, "mieli"), vec![2, 3]);
         assert_eq!(ordinals_of(&multi_terms, "tuli"), vec![1, 0]);
         assert_eq!(ordinals_of(&multi_terms, "tulen"), vec![0, 1]);
-        assert_eq!(ordinals_of(&multi_terms, "COVID"), vec![4, 5]);
+        assert_eq!(ordinals_of(&multi_terms, "COVID"), vec![5, 4]);
+        assert_eq!(ordinals_of(&multi_terms, "MP"), Vec::<usize>::new());
+
+        let ru = [entry("за́мок"), entry("замо́к"), entry("Мир"), entry("мир")];
+        let (default_ru, _) = run(&ru, "ru", false, false);
+        assert_eq!(ordinals_of(&default_ru, "замок"), vec![0]);
+        assert_eq!(ordinals_of(&default_ru, "мир"), vec![3]);
+        let (multi_ru, _) = run(&ru, "ru", true, false);
+        assert_eq!(ordinals_of(&multi_ru, "замок"), vec![0, 1]);
+        assert_eq!(ordinals_of(&multi_ru, "мир"), vec![3, 2]);
+        let (strict_ru, _) = run(&ru, "ru", true, true);
+        assert_eq!(ordinals_of(&strict_ru, "замок"), Vec::<usize>::new());
+        assert_eq!(ordinals_of(&strict_ru, "мир"), vec![3, 2]);
+
+        let (strict_uk, _) = run(&[entry("За́мок"), entry("Замо́к")], "uk", true, true);
+        assert_eq!(ordinals_of(&strict_uk, "замок"), Vec::<usize>::new());
+        assert_eq!(ordinals_of(&strict_uk, "Замок"), Vec::<usize>::new());
+
+        let (multi_space, _) = run(
+            &[entry("foo\u{00A0}bar"), entry("foo\u{2009}bar")],
+            "en",
+            true,
+            false,
+        );
+        assert_eq!(ordinals_of(&multi_space, "foo bar"), vec![0, 1]);
+
+        let nl_a = [with_infls("ijs", &["ĳs"]), entry("ĳs")];
+        let (default_a, _) = run(&nl_a, "nl", false, false);
+        assert!(default_a.iter().any(|t| t.label == "ijs"));
+        assert!(default_a.iter().any(|t| t.label == "ĳs"));
+        for (nl, expected) in [
+            (nl_a, vec![0, 1]),
+            ([with_infls("water", &["ijs"]), entry("ĳs")], vec![1, 0]),
+        ] {
+            let (multi_nl, table) = run(&nl, "nl", true, false);
+            let ijs_bytes = table.as_ref().unwrap().encode_label("ijs");
+            let matched: Vec<_> = multi_nl
+                .iter()
+                .filter(|t| t.label_bytes == ijs_bytes)
+                .collect();
+            assert_eq!(
+                matched.iter().map(|t| t.source_ordinal).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(matched.iter().all(|t| t.label == "ijs"));
+        }
     }
 
     #[test]

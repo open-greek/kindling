@@ -598,6 +598,8 @@ fn multi_entry_cli_keeps_duplicate_labels_and_opens_headword_first() {
 <idx:entry name="default" scriptable="yes"><idx:orth value="tuli"><b>tuli</b></idx:orth><p>fire</p></idx:entry><mbp:pagebreak/>
 <idx:entry name="default" scriptable="yes"><idx:orth value="mieli"><b>mieli</b></idx:orth><p>mind</p></idx:entry><mbp:pagebreak/>
 <idx:entry name="default" scriptable="yes"><idx:orth value="mieli"><b>mieli</b></idx:orth><p>wish</p></idx:entry><mbp:pagebreak/>
+<idx:entry name="default" scriptable="yes"><idx:orth value="ijs"><b>ijs</b></idx:orth><idx:infl><idx:iform value="ĳs"/></idx:infl><p>ice</p></idx:entry><mbp:pagebreak/>
+<idx:entry name="default" scriptable="yes"><idx:orth value="ĳs"><b>ĳs</b></idx:orth><p>ice variant</p></idx:entry><mbp:pagebreak/>
 </mbp:frameset></body></html>"#;
     let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
 <package version="2.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId">
@@ -658,6 +660,23 @@ fn multi_entry_cli_keeps_duplicate_labels_and_opens_headword_first() {
     assert_eq!(rep.run, vec!["tuli", "tuli"]);
     assert_eq!(rep.result.unwrap().position, tuli[0].position);
     assert_eq!(rep.order_breaks, 0);
+
+    let ijs: Vec<_> = multi_labels.iter().filter(|l| l.label == "ijs").collect();
+    assert_eq!(ijs.len(), 2);
+    assert_ne!(ijs[0].position, ijs[1].position);
+    assert_eq!(multi_labels.iter().filter(|l| l.label == "ĳs").count(), 0);
+    let ijs_rep = report(&multi_bytes, "ijs");
+    assert_eq!(ijs_rep.run, vec!["ijs", "ijs"]);
+    assert_eq!(ijs_rep.order_breaks, 0);
+
+    let ru_bytes = build_words("ru_multi", "ru", &["за́мок", "замо́к"], &["--multi-entry"]);
+    let ru_labels = kindling::lookup::orth_labels(&ru_bytes).unwrap();
+    let zamok: Vec<_> = ru_labels.iter().filter(|l| l.label == "замок").collect();
+    assert_eq!(zamok.len(), 2);
+    assert_ne!(zamok[0].position, zamok[1].position);
+    let ru_rep = report(&ru_bytes, "замок");
+    assert_eq!(ru_rep.run, vec!["замок", "замок"]);
+    assert_eq!(ru_rep.order_breaks, 0);
 
     std::fs::remove_dir_all(&dir).ok();
 }
