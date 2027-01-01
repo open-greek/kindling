@@ -1191,6 +1191,30 @@ fn choose(titles: &[Vec<u16>], word: &[u16], collator: &Collator) -> usize {
         .unwrap_or(0)
 }
 
+/// A stored lookup label and its text position in a dictionary's orth index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedLabel {
+    pub label: String,
+    pub position: u32,
+}
+
+/// Decode every stored lookup label and its text position from a dictionary
+/// MOBI's orth index, in index order. Returns `None` if the file is unreadable
+/// or has no dictionary index.
+pub fn orth_labels(mobi: &[u8]) -> Option<Vec<IndexedLabel>> {
+    let index = parse_orth_index(mobi)?;
+    Some(
+        index
+            .labels
+            .into_iter()
+            .map(|l| IndexedLabel {
+                label: text(&title_units(&l.units)),
+                position: l.position,
+            })
+            .collect(),
+    )
+}
+
 /// Resolve `query` against the dictionary in `mobi`, returning the label the
 /// Paperwhite 5 opens and its text position, or `None` if it opens nothing.
 pub fn lookup(mobi: &[u8], query: &str) -> Option<LookupResult> {

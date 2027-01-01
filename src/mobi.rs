@@ -141,6 +141,53 @@ pub fn build_mobi_from_extracted_with_fonts(
     force_user_fonts: bool,
     injection: Option<&crate::font_injection::FontInjection>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    build_mobi_from_extracted_with_multi_entry(
+        extracted,
+        output_path,
+        no_compress,
+        headwords_only,
+        srcs_data,
+        include_cmet,
+        no_hd_images,
+        creator_tag,
+        kf8_only,
+        doc_type,
+        kindle_limits,
+        self_check,
+        kindlegen_parity,
+        strict_accents,
+        fold_accents,
+        force_user_fonts,
+        injection,
+        false,
+    )
+}
+
+/// Build from a parsed EPUB with optional `multi_entry` indexing. When
+/// `multi_entry` is true, distinct `(label, entry)` targets sharing an orth
+/// lookup label are kept so Kindles can show their multi-entry picker. No
+/// effect on book builds.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mobi_from_extracted_with_multi_entry(
+    extracted: &ExtractedEpub,
+    output_path: &Path,
+    no_compress: bool,
+    headwords_only: bool,
+    srcs_data: Option<&[u8]>,
+    include_cmet: bool,
+    no_hd_images: bool,
+    creator_tag: bool,
+    kf8_only: bool,
+    doc_type: Option<&str>,
+    kindle_limits: bool,
+    self_check: bool,
+    kindlegen_parity: bool,
+    strict_accents: bool,
+    fold_accents: bool,
+    force_user_fonts: bool,
+    injection: Option<&crate::font_injection::FontInjection>,
+    multi_entry: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     if injection.is_some() && force_user_fonts {
         return Err("font injection conflicts with --force-user-fonts".into());
     }
@@ -175,6 +222,7 @@ pub fn build_mobi_from_extracted_with_fonts(
             output_path,
             no_compress,
             headwords_only,
+            multi_entry,
             srcs_data,
             include_cmet,
             creator_tag,
@@ -235,6 +283,7 @@ fn build_dictionary_mobi(
     output_path: &Path,
     no_compress: bool,
     headwords_only: bool,
+    multi_entry: bool,
     srcs_data: Option<&[u8]>,
     include_cmet: bool,
     creator_tag: bool,
@@ -588,11 +637,12 @@ fn build_dictionary_mobi(
     // (reader-dict/monolingual#2770). `--headwords-only` is the flag that
     // actually turns this off, and it is off by default.
     eprintln!("Building lookup terms...");
-    let (lookup_terms, gen_ordt) = build_lookup_terms(
+    let (lookup_terms, gen_ordt) = build_lookup_terms_inner(
         &all_entries,
         &entry_positions,
         &text_content,
         headwords_only,
+        multi_entry,
         &opf.dict_in_language,
         strict_accents,
         fold_accents,
@@ -5669,6 +5719,7 @@ fn accented_letter_count(label: &str) -> usize {
 /// as ORDT symbol sequences and sorted by their collation keys instead
 /// of UTF-16BE byte order; the returned `OrdtTables` must then be
 /// embedded in the orth primary INDX. See `crate::ordt` and issue #11.
+#[cfg(test)]
 fn build_lookup_terms(
     entries: &[DictionaryEntry],
     positions: &[(usize, usize)],
@@ -5678,10 +5729,134 @@ fn build_lookup_terms(
     strict_accents: bool,
     fold_accents: bool,
 ) -> (Vec<LookupTerm>, Option<crate::ordt::OrdtTables>) {
+    build_lookup_terms_inner(
+        entries,
+        positions,
+        text_bytes,
+        headwords_only,
+        false,
+        dict_lang,
+        strict_accents,
+        fold_accents,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lookup_terms_inner(
+    entries: &[DictionaryEntry],
+    positions: &[(usize, usize)],
+    text_bytes: &[u8],
+    headwords_only: bool,
+    multi_entry: bool,
+    dict_lang: &str,
+    strict_accents: bool,
+    fold_accents: bool,
+) -> (Vec<LookupTerm>, Option<crate::ordt::OrdtTables>) {
     use std::collections::HashMap;
 
-    let mut terms: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+    type TermTarget = (usize, usize, usize, usize);
+    #[derive(Clone)]
+    enum TermTargets {
+        One(bool, TermTarget),
+        Many(Vec<(bool, TermTarget)>),
+    }
+
+    impl TermTargets {
+        fn push_unique(&mut self, is_headword: bool, target: TermTarget) {
+            match self {
+                Self::One(hw, first) => {
+                    if first.3 == target.3 {
+                        *hw |= is_headword;
+                    } else {
+                        let prev = (*hw, *first);
+                        *self = Self::Many(vec![prev, (is_headword, target)]);
+                    }
+                }
+                Self::Many(list) => {
+                    if let Some((hw, _)) = list.iter_mut().find(|(_, t)| t.3 == target.3) {
+                        *hw |= is_headword;
+                    } else {
+                        list.push((is_headword, target));
+                    }
+                }
+            }
+        }
+
+        fn extend_unique(&mut self, other: &Self, preserve_headword: bool) {
+            match other {
+                Self::One(hw, target) => self.push_unique(*hw && preserve_headword, *target),
+                Self::Many(list) => {
+                    for &(hw, target) in list {
+                        self.push_unique(hw && preserve_headword, target);
+                    }
+                }
+            }
+        }
+
+        fn first_target(&self) -> TermTarget {
+            match self {
+                Self::One(_, t) => *t,
+                Self::Many(list) => list[0].1,
+            }
+        }
+
+        fn contains_ordinal(&self, ord: usize) -> bool {
+            match self {
+                Self::One(_, t) => t.3 == ord,
+                Self::Many(list) => list.iter().any(|(_, t)| t.3 == ord),
+            }
+        }
+
+        fn same_ordinals(&self, other: &Self) -> bool {
+            self.len() == other.len()
+                && match self {
+                    Self::One(_, t) => other.contains_ordinal(t.3),
+                    Self::Many(list) => list.iter().all(|(_, t)| other.contains_ordinal(t.3)),
+                }
+        }
+
+        fn len(&self) -> usize {
+            match self {
+                Self::One(_, _) => 1,
+                Self::Many(list) => list.len(),
+            }
+        }
+    }
+
+    fn insert_alias(
+        terms: &mut HashMap<String, TermTargets>,
+        ordered_labels: &mut Vec<String>,
+        created_in_pass: &mut HashSet<String>,
+        alias: String,
+        target: &TermTargets,
+        multi_entry: bool,
+    ) -> bool {
+        match terms.entry(alias) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                ordered_labels.push(slot.key().clone());
+                if multi_entry {
+                    created_in_pass.insert(slot.key().clone());
+                }
+                slot.insert(target.clone());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) if multi_entry => {
+                let preserve_hw = created_in_pass.contains(slot.key());
+                slot.get_mut().extend_unique(target, preserve_hw);
+                false
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    let mut terms: HashMap<String, TermTargets> = HashMap::new();
     let mut headwords: HashSet<String> = HashSet::new();
+    let track_hw_display_lens = multi_entry && !headwords_only;
+    let mut hw_display_lens: Vec<usize> = Vec::with_capacity(if track_hw_display_lens {
+        entries.len()
+    } else {
+        0
+    });
     // Labels in document (first-appearance) order. The generated-ORDT
     // symbol table is numbered in this order (symbol 3 is the first
     // label's lead byte; trailing high-byte symbols follow first
@@ -5705,14 +5880,25 @@ fn build_lookup_terms(
                 hw_display_len = 3 + hw_bytes.len() + 4;
             }
         }
-
-        if !terms.contains_key(hw) {
-            ordered_labels.push(hw.clone());
+        if track_hw_display_lens {
+            hw_display_lens.push(hw_display_len);
         }
-        terms.insert(
-            hw.clone(),
-            (start_pos, text_len, hw_display_len, entry_ordinal),
-        );
+
+        let target = (start_pos, text_len, hw_display_len, entry_ordinal);
+        if multi_entry {
+            match terms.get_mut(hw) {
+                Some(slot) => slot.push_unique(true, target),
+                None => {
+                    ordered_labels.push(hw.clone());
+                    terms.insert(hw.clone(), TermTargets::One(true, target));
+                }
+            }
+        } else {
+            if !terms.contains_key(hw) {
+                ordered_labels.push(hw.clone());
+            }
+            terms.insert(hw.clone(), TermTargets::One(true, target));
+        }
         headwords.insert(hw.clone());
     }
 
@@ -5722,17 +5908,33 @@ fn build_lookup_terms(
             entries.iter().zip(positions.iter()).enumerate()
         {
             for iform in &entry.inflections {
-                if !terms.contains_key(iform) && !iform.chars().any(|c| bad_chars.contains(&c)) {
+                if iform.chars().any(|c| bad_chars.contains(&c)) {
+                    continue;
+                }
+                if multi_entry {
+                    let hw_display_len = hw_display_lens[entry_ordinal];
+                    let target = (start_pos, text_len, hw_display_len, entry_ordinal);
+                    match terms.get_mut(iform) {
+                        Some(slot) => slot.push_unique(false, target),
+                        None => {
+                            ordered_labels.push(iform.clone());
+                            terms.insert(iform.clone(), TermTargets::One(false, target));
+                        }
+                    }
+                } else if !terms.contains_key(iform) {
                     let hw = &entry.headword;
-                    let hw_display_len = if let Some((_, _, hdl, _)) = terms.get(hw) {
-                        *hdl
+                    let hw_display_len = if let Some(first) = terms.get(hw) {
+                        first.first_target().2
                     } else {
                         3 + iform.len() + 4 + 1
                     };
                     ordered_labels.push(iform.clone());
                     terms.insert(
                         iform.clone(),
-                        (start_pos, text_len, hw_display_len, entry_ordinal),
+                        TermTargets::One(
+                            false,
+                            (start_pos, text_len, hw_display_len, entry_ordinal),
+                        ),
                     );
                 }
             }
@@ -5770,9 +5972,10 @@ fn build_lookup_terms(
             }
         };
         let mut added = 0usize;
+        let mut created_in_pass: HashSet<String> = HashSet::new();
         let snapshot: Vec<String> = ordered_labels.clone();
         for label in snapshot {
-            let target = terms[&label];
+            let target = terms[&label].clone();
             let aliases = if strict_accents {
                 vec![lowercase(&label)]
             } else {
@@ -5782,9 +5985,16 @@ fn build_lookup_terms(
                 vec![stripped, lowered, lowered_stripped]
             };
             for alias in aliases {
-                if alias != label && !terms.contains_key(&alias) {
-                    ordered_labels.push(alias.clone());
-                    terms.insert(alias, target);
+                if alias != label
+                    && insert_alias(
+                        &mut terms,
+                        &mut ordered_labels,
+                        &mut created_in_pass,
+                        alias,
+                        &target,
+                        multi_entry,
+                    )
+                {
                     added += 1;
                 }
             }
@@ -5806,13 +6016,22 @@ fn build_lookup_terms(
     // so a source that already ships both forms just dedupes.
     {
         let mut added = 0usize;
+        let mut created_in_pass: HashSet<String> = HashSet::new();
         let snapshot: Vec<String> = ordered_labels.clone();
         for label in snapshot {
             let alias = normalize_exotic_spaces(&label);
-            if alias != label && !alias.trim().is_empty() && !terms.contains_key(&alias) {
-                let target = terms[&label];
-                ordered_labels.push(alias.clone());
-                terms.insert(alias, target);
+            if alias == label || alias.trim().is_empty() {
+                continue;
+            }
+            let target = terms[&label].clone();
+            if insert_alias(
+                &mut terms,
+                &mut ordered_labels,
+                &mut created_in_pass,
+                alias,
+                &target,
+                multi_entry,
+            ) {
                 added += 1;
             }
         }
@@ -5845,13 +6064,19 @@ fn build_lookup_terms(
     if !generated {
         let romanian = locale_code(dict_lang) & 0xFF == 0x18;
         let mut added = 0usize;
+        let mut created_in_pass: HashSet<String> = HashSet::new();
         let snapshot: Vec<String> = ordered_labels.clone();
         for label in snapshot {
-            let target = terms[&label];
+            let target = terms[&label].clone();
             for alias in romanian_letter_aliases(&label, romanian) {
-                if let std::collections::hash_map::Entry::Vacant(slot) = terms.entry(alias) {
-                    ordered_labels.push(slot.key().clone());
-                    slot.insert(target);
+                if insert_alias(
+                    &mut terms,
+                    &mut ordered_labels,
+                    &mut created_in_pass,
+                    alias,
+                    &target,
+                    multi_entry,
+                ) {
                     added += 1;
                 }
             }
@@ -5898,11 +6123,11 @@ fn build_lookup_terms(
         // Each rewritten spelling no label has and whose weights differ from
         // its label's, with those weights, whether only the Kindle 4 looks
         // the label up by it, and the label's term, in label order.
-        type Alias = (String, Vec<u16>, bool, (usize, usize, usize, usize));
+        type Alias = (String, Vec<u16>, bool, TermTargets);
         let aliases: Vec<Alias> = ordered_labels
             .par_iter()
             .flat_map_iter(|label| {
-                let target = terms[label];
+                let targets = &terms[label];
                 let mut label_key = None;
                 let mut out = Vec::new();
                 // A label that spells a letter as its marker and second letter,
@@ -5921,7 +6146,7 @@ fn build_lookup_terms(
                     }
                     let key = key_of(&spelling.text);
                     if !key.is_empty() && key != *label_key.get_or_insert_with(|| key_of(label)) {
-                        out.push((spelling.text, key, spelling.kindle4_only, target));
+                        out.push((spelling.text, key, spelling.kindle4_only, targets.clone()));
                     }
                 }
                 out
@@ -5929,27 +6154,33 @@ fn build_lookup_terms(
             .collect();
         if !aliases.is_empty() {
             // For each key an alias would have, whether only Kindle 4
-            // spellings have it, and the entry it would open, or None once
-            // two entries weigh the same. A Paperwhite spelling takes the key
-            // from Kindle 4 spellings of other entries, so a Kindle 4 alias
-            // never takes a key a Paperwhite looks some label up by.
-            let mut claims: HashMap<Vec<u16>, (bool, Option<usize>)> = HashMap::new();
-            for (_, key, kindle4_only, target) in &aliases {
+            // spellings have it, and the entry or entries it would open, or
+            // None once two distinct target sets weigh the same. A Paperwhite
+            // spelling takes the key from Kindle 4 spellings of other entries,
+            // so a Kindle 4 alias never takes a key a Paperwhite looks some
+            // label up by.
+            let mut claims: HashMap<Vec<u16>, (bool, Option<TermTargets>)> = HashMap::new();
+            for (_, key, kindle4_only, targets) in &aliases {
                 let claim = claims
                     .entry(key.clone())
-                    .or_insert((*kindle4_only, Some(target.3)));
+                    .or_insert_with(|| (*kindle4_only, Some(targets.clone())));
                 if claim.0 && !*kindle4_only {
-                    *claim = (false, Some(target.3));
-                } else if claim.0 == *kindle4_only && claim.1 != Some(target.3) {
+                    *claim = (false, Some(targets.clone()));
+                } else if claim.0 == *kindle4_only
+                    && !claim
+                        .1
+                        .as_ref()
+                        .is_some_and(|existing| existing.same_ordinals(targets))
+                {
                     claim.1 = None;
                 }
             }
             let taken: Vec<Vec<u16>> = terms
                 .par_iter()
-                .filter_map(|(label, target)| {
+                .filter_map(|(label, targets)| {
                     let key = key_of(label);
                     match claims.get(&key) {
-                        Some((_, Some(entry))) if *entry != target.3 => Some(key),
+                        Some((_, Some(claimed))) if !targets.same_ordinals(claimed) => Some(key),
                         _ => None,
                     }
                 })
@@ -5960,13 +6191,16 @@ fn build_lookup_terms(
                 }
             }
             let mut added = 0usize;
-            for (spelling, key, kindle4_only, target) in aliases {
-                if claims[&key] != (kindle4_only, Some(target.3)) {
+            for (spelling, key, kindle4_only, targets) in aliases {
+                if !matches!(
+                    claims.get(&key),
+                    Some((k4, Some(claimed))) if *k4 == kindle4_only && claimed.same_ordinals(&targets)
+                ) {
                     continue;
                 }
                 if let std::collections::hash_map::Entry::Vacant(slot) = terms.entry(spelling) {
                     ordered_labels.push(slot.key().clone());
-                    slot.insert(target);
+                    slot.insert(targets);
                     added += 1;
                 }
             }
@@ -5999,15 +6233,18 @@ fn build_lookup_terms(
                 continue;
             }
             let lowercase: String = first.to_lowercase().chain(chars).collect();
-            let Some(&target) = terms.get(&lowercase) else {
+            let Some(lower_targets) = terms.get(&lowercase) else {
                 continue;
             };
-            if target.3 == terms[&label].3 {
+            // Only a shared single entry makes the alias redundant. With
+            // multiple targets the prefix can put a different headword first.
+            if lower_targets.len() == 1 && lower_targets.same_ordinals(&terms[&label]) {
                 continue;
             }
+            let cloned = lower_targets.clone();
             if let std::collections::hash_map::Entry::Vacant(slot) = terms.entry(word.to_string()) {
                 ordered_labels.push(slot.key().clone());
-                slot.insert(target);
+                slot.insert(cloned);
                 added += 1;
             }
         }
@@ -6016,7 +6253,16 @@ fn build_lookup_terms(
         }
     }
 
-    eprintln!("Encoding {} unique lookup terms...", terms.len());
+    let mut total_terms: usize = terms.values().map(TermTargets::len).sum();
+    if multi_entry {
+        eprintln!(
+            "Encoding {} lookup terms ({} unique labels)...",
+            total_terms,
+            terms.len()
+        );
+    } else {
+        eprintln!("Encoding {} unique lookup terms...", terms.len());
+    }
     // A Kindle weighs the Hangul jamo in an order this sort does not
     // reproduce (see `ordt::is_unmodeled_hangul_jamo`), so name the labels
     // that may be out of reach rather than leave that to a failed lookup.
@@ -6098,6 +6344,36 @@ fn build_lookup_terms(
             None => crate::ordt::encode_plain_label(label),
         };
         label_bytes_map.insert(label.clone(), bytes);
+    }
+
+    if multi_entry {
+        let mut by_bytes: HashMap<Vec<u8>, (String, TermTargets)> =
+            HashMap::with_capacity(terms.len());
+        for (label, targets) in terms.drain() {
+            let bytes = label_bytes_map.remove(&label).unwrap();
+            match by_bytes.entry(bytes) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((label, targets));
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let (existing_label, existing_targets) = slot.get_mut();
+                    existing_targets.extend_unique(&targets, true);
+                    if (crate::ordt::one_letter_pair_count(&label), label.as_str())
+                        < (
+                            crate::ordt::one_letter_pair_count(existing_label),
+                            existing_label.as_str(),
+                        )
+                    {
+                        *existing_label = label;
+                    }
+                }
+            }
+        }
+        for (bytes, (label, targets)) in by_bytes {
+            label_bytes_map.insert(label.clone(), bytes);
+            terms.insert(label, targets);
+        }
+        total_terms = terms.values().map(TermTargets::len).sum();
     }
 
     let mut sorted_labels: Vec<String> = terms.keys().cloned().collect();
@@ -6256,20 +6532,38 @@ fn build_lookup_terms(
         }
     }
 
-    let lookup_terms = sorted_labels
-        .into_iter()
-        .map(|label| {
-            let (start_pos, text_len, hw_display_len, source_ordinal) = terms[&label];
-            LookupTerm {
-                label: label.clone(),
-                label_bytes: label_bytes_map[&label].clone(),
-                start_pos,
-                text_len,
-                headword_display_len: hw_display_len,
-                source_ordinal,
+    let mut lookup_terms = Vec::with_capacity(total_terms);
+    for label in sorted_labels {
+        let bytes = label_bytes_map.remove(&label).unwrap();
+        let targets = terms.remove(&label).unwrap();
+        match targets {
+            TermTargets::One(_, (start_pos, text_len, headword_display_len, source_ordinal)) => {
+                lookup_terms.push(LookupTerm {
+                    label,
+                    label_bytes: bytes,
+                    start_pos,
+                    text_len,
+                    headword_display_len,
+                    source_ordinal,
+                });
             }
-        })
-        .collect();
+            TermTargets::Many(mut list) => {
+                // Headwords (<idx:orth>) come before inflections (<idx:iform>);
+                // ties preserve HTML document order (entry_ordinal).
+                list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.3.cmp(&b.1.3)));
+                for (_, (start_pos, text_len, headword_display_len, source_ordinal)) in list {
+                    lookup_terms.push(LookupTerm {
+                        label: label.clone(),
+                        label_bytes: bytes.clone(),
+                        start_pos,
+                        text_len,
+                        headword_display_len,
+                        source_ordinal,
+                    });
+                }
+            }
+        }
+    }
     (lookup_terms, gen_ordt)
 }
 
@@ -6382,6 +6676,92 @@ mod punctuated_label_order_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn multi_entry_retains_distinct_targets_and_orders_headwords_first() {
+        let with_infls = |hw: &str, infls: &[&str]| DictionaryEntry {
+            headword: hw.to_string(),
+            inflections: infls.iter().map(|s| s.to_string()).collect(),
+            html_content: String::new(),
+        };
+        let run = |entries: &[DictionaryEntry], lang: &str, multi: bool, strict: bool| {
+            let positions: Vec<(usize, usize)> =
+                (0..entries.len()).map(|i| (i * 100, 50)).collect();
+            build_lookup_terms_inner(entries, &positions, b"", false, multi, lang, strict, false)
+        };
+        let ordinals_of = |terms: &[LookupTerm], label: &str| -> Vec<usize> {
+            terms
+                .iter()
+                .filter(|t| t.label == label)
+                .map(|t| t.source_ordinal)
+                .collect()
+        };
+
+        let entries = vec![
+            with_infls("tulla", &["tulen", "tulen", "tuli"]),
+            with_infls("tuli", &["tuli", "tulen"]),
+            entry("mieli"),
+            entry("mieli"),
+            with_infls("coronavirus", &["COVID-19"]),
+            entry("COVID-19"),
+            entry("MP3"),
+            entry("MP4"),
+        ];
+        let (default_terms, _) = run(&entries, "fi", false, false);
+        for label in ["tuli", "tulen", "mieli"] {
+            assert_eq!(ordinals_of(&default_terms, label).len(), 1, "{label}");
+        }
+        let (multi_terms, _) = run(&entries, "fi", true, false);
+        assert_eq!(ordinals_of(&multi_terms, "mieli"), vec![2, 3]);
+        assert_eq!(ordinals_of(&multi_terms, "tuli"), vec![1, 0]);
+        assert_eq!(ordinals_of(&multi_terms, "tulen"), vec![0, 1]);
+        assert_eq!(ordinals_of(&multi_terms, "COVID"), vec![5, 4]);
+        assert_eq!(ordinals_of(&multi_terms, "MP"), Vec::<usize>::new());
+
+        let ru = [entry("за́мок"), entry("замо́к"), entry("Мир"), entry("мир")];
+        let (default_ru, _) = run(&ru, "ru", false, false);
+        assert_eq!(ordinals_of(&default_ru, "замок"), vec![0]);
+        assert_eq!(ordinals_of(&default_ru, "мир"), vec![3]);
+        let (multi_ru, _) = run(&ru, "ru", true, false);
+        assert_eq!(ordinals_of(&multi_ru, "замок"), vec![0, 1]);
+        assert_eq!(ordinals_of(&multi_ru, "мир"), vec![3, 2]);
+        let (strict_ru, _) = run(&ru, "ru", true, true);
+        assert_eq!(ordinals_of(&strict_ru, "замок"), Vec::<usize>::new());
+        assert_eq!(ordinals_of(&strict_ru, "мир"), vec![3, 2]);
+
+        let (strict_uk, _) = run(&[entry("За́мок"), entry("Замо́к")], "uk", true, true);
+        assert_eq!(ordinals_of(&strict_uk, "замок"), Vec::<usize>::new());
+        assert_eq!(ordinals_of(&strict_uk, "Замок"), Vec::<usize>::new());
+
+        let (multi_space, _) = run(
+            &[entry("foo\u{00A0}bar"), entry("foo\u{2009}bar")],
+            "en",
+            true,
+            false,
+        );
+        assert_eq!(ordinals_of(&multi_space, "foo bar"), vec![0, 1]);
+
+        let nl_a = [with_infls("ijs", &["ĳs"]), entry("ĳs")];
+        let (default_a, _) = run(&nl_a, "nl", false, false);
+        assert!(default_a.iter().any(|t| t.label == "ijs"));
+        assert!(default_a.iter().any(|t| t.label == "ĳs"));
+        for (nl, expected) in [
+            (nl_a, vec![0, 1]),
+            ([with_infls("water", &["ijs"]), entry("ĳs")], vec![1, 0]),
+        ] {
+            let (multi_nl, table) = run(&nl, "nl", true, false);
+            let ijs_bytes = table.as_ref().unwrap().encode_label("ijs");
+            let matched: Vec<_> = multi_nl
+                .iter()
+                .filter(|t| t.label_bytes == ijs_bytes)
+                .collect();
+            assert_eq!(
+                matched.iter().map(|t| t.source_ordinal).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(matched.iter().all(|t| t.label == "ijs"));
         }
     }
 
@@ -6980,6 +7360,41 @@ mod punctuated_label_order_tests {
         let labels = sorted_in(&["über", "ÜBER-", "zu", "Zu--"], "de", false, false);
         assert!(!labels.iter().any(|l| l == "ÜBER"), "{labels:?}");
         assert!(labels.iter().any(|l| l == "Zu"), "{labels:?}");
+    }
+
+    #[test]
+    fn german_capitalized_prefix_keeps_lowercase_targets_in_multi_entry_mode() {
+        let positions = [(0, 10), (100, 10)];
+        for (word, prefix) in [(0, 1), (1, 0)] {
+            let mut entries = [entry("nach"), entry("Nach-")];
+            entries.swap(0, word);
+            entries[word].inflections.push("Nach-".into());
+
+            // Even when both labels reach the same entries, their headwords
+            // take priority in opposite orders.
+            for reciprocal in [false, true] {
+                if reciprocal {
+                    entries[prefix].inflections.push("nach".into());
+                }
+                let (terms, _) = build_lookup_terms_inner(
+                    &entries, &positions, b"", false, true, "de", false, false,
+                );
+                let targets = |label: &str| {
+                    terms
+                        .iter()
+                        .filter(|t| t.label == label)
+                        .map(|t| t.source_ordinal)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(targets("Nach-"), [prefix, word]);
+                let expected = if reciprocal {
+                    vec![word, prefix]
+                } else {
+                    vec![word]
+                };
+                assert_eq!(targets("Nach"), expected);
+            }
+        }
     }
 
     #[test]

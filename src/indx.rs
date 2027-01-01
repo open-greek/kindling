@@ -13,6 +13,10 @@ use crate::vwi::encode_vwi_inv;
 
 const INDX_HEADER_LENGTH: usize = 192;
 const MAX_INDX_DATA_SIZE: usize = 64000;
+/// Hard ceiling for an INDX data record (header + entries + IDXT offsets),
+/// kept below 65,536 so 16-bit IDXT offsets never wrap when extending a leaf
+/// to keep identical labels together.
+const MAX_INDX_RECORD_SIZE: usize = 65500;
 
 /// ORDT/SPL sort tables extracted from kindlegen Greek dictionary output.
 /// Embedded as static data (3906 bytes).
@@ -239,7 +243,7 @@ pub fn build_orth_indx(
     // the `prev_label_bytes` argument is ignored for the output bytes). The
     // data-record chunking below is serial because it needs to track
     // running byte sizes, but the per-entry encoding was the dominant cost.
-    let encoded_entries: Vec<Vec<u8>> = lookup_terms
+    let mut encoded_entries: Vec<Vec<u8>> = lookup_terms
         .par_iter()
         .map(|term| {
             let tag_values: [(u8, u32); 2] =
@@ -259,38 +263,67 @@ pub fn build_orth_indx(
     let mut prev_label_bytes: Vec<u8> = Vec::new();
 
     let total_terms = lookup_terms.len();
-    for (term_idx, (term, entry_bytes)) in lookup_terms.iter().zip(encoded_entries).enumerate() {
-        if term_idx % 500000 == 0 && term_idx > 0 {
-            eprintln!(
-                "  Encoded {} / {} INDX entries ({:.0}%)...",
-                term_idx,
-                total_terms,
-                100.0 * term_idx as f64 / total_terms as f64
-            );
+    let mut group_start = 0;
+    while group_start < total_terms {
+        let group_label = &lookup_terms[group_start].label_bytes;
+        let mut group_end = group_start + 1;
+        while group_end < total_terms && lookup_terms[group_end].label_bytes == *group_label {
+            group_end += 1;
         }
+        let group_overhead: usize = encoded_entries[group_start..group_end]
+            .iter()
+            .map(|e| e.len() + 2)
+            .sum();
 
-        let entry_overhead = entry_bytes.len() + 2;
-
-        if current_data_size + entry_overhead > MAX_INDX_DATA_SIZE && !current_entries.is_empty() {
+        // Keep identical labels in the same leaf record so binary search finds
+        // all entries for a label in one leaf. Move the whole group to a fresh
+        // leaf when it would otherwise straddle a boundary; only split
+        // mid-group when the group itself exceeds MAX_INDX_RECORD_SIZE.
+        let fits_whole_leaf = INDX_HEADER_LENGTH + group_overhead < MAX_INDX_RECORD_SIZE;
+        if !current_entries.is_empty() && current_data_size + group_overhead > MAX_INDX_DATA_SIZE {
             let rec = build_indx_data_record(&current_entries);
             data_records.push(rec);
-            last_labels.push(prev_label_bytes.clone());
+            last_labels.push(std::mem::take(&mut prev_label_bytes));
             data_counts.push(current_entries.len() as u32);
-
             current_entries.clear();
             current_data_size = 0;
-            prev_label_bytes.clear();
+        }
 
+        for (offset, slot) in encoded_entries[group_start..group_end]
+            .iter_mut()
+            .enumerate()
+        {
+            let term_idx = group_start + offset;
+            if term_idx % 500000 == 0 && term_idx > 0 {
+                eprintln!(
+                    "  Encoded {} / {} INDX entries ({:.0}%)...",
+                    term_idx,
+                    total_terms,
+                    100.0 * term_idx as f64 / total_terms as f64
+                );
+            }
+
+            let entry_bytes = std::mem::take(slot);
+            let entry_overhead = entry_bytes.len() + 2;
+            if !fits_whole_leaf
+                && !current_entries.is_empty()
+                && current_data_size + entry_overhead > MAX_INDX_DATA_SIZE
+            {
+                let rec = build_indx_data_record(&current_entries);
+                data_records.push(rec);
+                last_labels.push(group_label.clone());
+                data_counts.push(current_entries.len() as u32);
+                current_entries.clear();
+                current_data_size = 0;
+            }
             // Re-encode without prefix reference
             // (No-op with prefix compression disabled: entry_bytes is already
             //  produced from an empty prev.  Reuse the already-encoded bytes.)
             current_entries.push(entry_bytes);
             current_data_size += entry_overhead;
-        } else {
-            current_entries.push(entry_bytes);
-            current_data_size += entry_overhead;
         }
-        prev_label_bytes = term.label_bytes.clone();
+        prev_label_bytes = group_label.clone();
+        group_start = group_end;
     }
 
     if !current_entries.is_empty() {
@@ -1062,6 +1095,110 @@ mod tests {
         assert!(
             routing.iter().all(|(l, _)| !l.is_empty()),
             "routing labels present"
+        );
+    }
+
+    #[test]
+    fn duplicate_labels_stay_in_one_leaf_past_chunk_threshold() {
+        let leaf_labels = |d: &[u8]| -> Vec<Vec<u8>> {
+            assert!(d.len() < 65536, "leaf exceeded 64 KiB: {}", d.len());
+            let idxt = rd32(d, 20) as usize;
+            let count = rd32(d, 24) as usize;
+            let offsets: Vec<u16> = (0..count)
+                .map(|j| u16::from_be_bytes([d[idxt + 4 + 2 * j], d[idxt + 5 + 2 * j]]))
+                .collect();
+            assert!(
+                offsets.windows(2).all(|w| w[0] < w[1]),
+                "leaf IDXT offsets must be strictly increasing"
+            );
+            offsets
+                .into_iter()
+                .map(|off| {
+                    let off = usize::from(off);
+                    let len = usize::from(d[off]);
+                    d[off + 1..off + 1 + len].to_vec()
+                })
+                .collect()
+        };
+        let term = |label: &str, label_bytes: &[u8], ord: usize| LookupTerm {
+            label: label.to_string(),
+            label_bytes: label_bytes.to_vec(),
+            start_pos: ord * 4,
+            text_len: 3,
+            headword_display_len: 3,
+            source_ordinal: ord,
+        };
+        let chars: HashSet<char> = "abcdefghijklmnopqrstuvwxyz0123456789".chars().collect();
+
+        let mut terms: Vec<LookupTerm> = Vec::with_capacity(6000);
+        for i in 0..3000usize {
+            let label = format!("term{:08}", i);
+            let label_bytes = encode_indx_label(&label);
+            for dup in 0..2usize {
+                terms.push(term(&label, &label_bytes, i * 2 + dup));
+            }
+        }
+        let recs = build_orth_indx(&terms, &chars, false, 9, None);
+        let n = rd32(&recs[0], 24) as usize;
+        assert!(n >= 2, "expected a multi-leaf build, got {n} leaves");
+        let mut prev_last: Option<Vec<u8>> = None;
+        for k in 0..n {
+            let labels = leaf_labels(&recs[1 + k]);
+            if let Some(pl) = &prev_last {
+                assert_ne!(pl, &labels[0], "duplicate label split before leaf {k}");
+            }
+            prev_last = labels.last().cloned();
+        }
+
+        // Filler totaling ~63,500 bytes followed by 12 identical 200-byte labels
+        // (~2,500 bytes total): the whole group moves intact to leaf 1.
+        let mut near_terms: Vec<LookupTerm> = (0..310usize)
+            .map(|i| {
+                let label = format!("a{:03}{}", i, "a".repeat(96));
+                let bytes = encode_indx_label(&label);
+                term(&label, &bytes, i)
+            })
+            .collect();
+        let target_label = "z".repeat(100);
+        let target_bytes = encode_indx_label(&target_label);
+        for dup in 0..12usize {
+            near_terms.push(term(&target_label, &target_bytes, 310 + dup));
+        }
+        let near_recs = build_orth_indx(&near_terms, &chars, false, 9, None);
+        assert_eq!(rd32(&near_recs[0], 24), 2);
+        assert_eq!(
+            leaf_labels(&near_recs[1])
+                .iter()
+                .filter(|l| **l == target_bytes)
+                .count(),
+            0
+        );
+        assert_eq!(
+            leaf_labels(&near_recs[2])
+                .iter()
+                .filter(|l| **l == target_bytes)
+                .count(),
+            12
+        );
+
+        // Oversized group: 350 x 220-byte identical labels (~79,000 bytes)
+        // exceeds MAX_INDX_RECORD_SIZE and must split cleanly across leaves.
+        let big_label = "b".repeat(110);
+        let big_bytes = encode_indx_label(&big_label);
+        let big_terms: Vec<LookupTerm> = (0..350usize)
+            .map(|ord| term(&big_label, &big_bytes, ord))
+            .collect();
+        let big_recs = build_orth_indx(&big_terms, &chars, false, 9, None);
+        let big_n = rd32(&big_recs[0], 24) as usize;
+        assert!(
+            big_n >= 2,
+            "expected oversized group to split across leaves"
+        );
+        assert_eq!(
+            (0..big_n)
+                .map(|k| leaf_labels(&big_recs[1 + k]).len())
+                .sum::<usize>(),
+            350
         );
     }
 }

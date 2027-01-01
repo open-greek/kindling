@@ -584,3 +584,99 @@ fn lookup_note_leaves_out_a_missing_language_code() {
     );
     assert!(!notes.contains("(\"\")"), "{notes}");
 }
+
+#[test]
+fn multi_entry_cli_keeps_duplicate_labels_and_opens_headword_first() {
+    let dir = std::env::temp_dir().join(format!("kindling_lookup_multi_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let html = r#"<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:idx="http://www.mobipocket.com/idx" xmlns:mbp="http://www.mobipocket.com">
+<head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"/><title>multi</title></head>
+<body><mbp:frameset>
+<idx:entry name="default" scriptable="yes"><idx:orth value="tulla"><b>tulla</b></idx:orth><idx:infl><idx:iform value="tuli"/></idx:infl><p>to come</p></idx:entry><mbp:pagebreak/>
+<idx:entry name="default" scriptable="yes"><idx:orth value="tuli"><b>tuli</b></idx:orth><p>fire</p></idx:entry><mbp:pagebreak/>
+<idx:entry name="default" scriptable="yes"><idx:orth value="mieli"><b>mieli</b></idx:orth><p>mind</p></idx:entry><mbp:pagebreak/>
+<idx:entry name="default" scriptable="yes"><idx:orth value="mieli"><b>mieli</b></idx:orth><p>wish</p></idx:entry><mbp:pagebreak/>
+<idx:entry name="default" scriptable="yes"><idx:orth value="ijs"><b>ijs</b></idx:orth><idx:infl><idx:iform value="ĳs"/></idx:infl><p>ice</p></idx:entry><mbp:pagebreak/>
+<idx:entry name="default" scriptable="yes"><idx:orth value="ĳs"><b>ĳs</b></idx:orth><p>ice variant</p></idx:entry><mbp:pagebreak/>
+</mbp:frameset></body></html>"#;
+    let opf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<package version="2.0" xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>multi</dc:title><dc:language>fi</dc:language><dc:identifier id="BookId">kindling-lookup-multi</dc:identifier><x-metadata><DictionaryInLanguage>fi</DictionaryInLanguage><DictionaryOutLanguage>en</DictionaryOutLanguage><DefaultLookupIndex>default</DefaultLookupIndex></x-metadata></metadata>
+<manifest><item id="content" href="content.html" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="content"/></spine></package>"#;
+    let opf_path = dir.join("dict.opf");
+    std::fs::write(dir.join("content.html"), html).unwrap();
+    std::fs::write(&opf_path, opf).unwrap();
+
+    let build = |name: &str, extra: &[&str]| {
+        let out = dir.join(name);
+        let status = Command::new(kindling_bin())
+            .args(["build"])
+            .arg(&opf_path)
+            .arg("-o")
+            .arg(&out)
+            .arg("--no-validate")
+            .args(extra)
+            .output()
+            .expect("spawn kindling-cli");
+        assert!(
+            status.status.success(),
+            "{name} failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        std::fs::read(&out).unwrap()
+    };
+
+    let default_bytes = build("default.mobi", &[]);
+    let default_labels = kindling::lookup::orth_labels(&default_bytes).unwrap();
+    assert_eq!(
+        default_labels.iter().filter(|l| l.label == "tuli").count(),
+        1
+    );
+    assert_eq!(
+        default_labels.iter().filter(|l| l.label == "mieli").count(),
+        1
+    );
+
+    let multi_bytes = build("multi.mobi", &["--multi-entry"]);
+    let multi_labels = kindling::lookup::orth_labels(&multi_bytes).unwrap();
+    let tulla_pos = multi_labels
+        .iter()
+        .find(|l| l.label == "tulla")
+        .unwrap()
+        .position;
+    let tuli: Vec<_> = multi_labels.iter().filter(|l| l.label == "tuli").collect();
+    assert_eq!(tuli.len(), 2);
+    assert_ne!(tuli[0].position, tuli[1].position);
+    assert_eq!(tuli[1].position, tulla_pos);
+
+    let mieli: Vec<_> = multi_labels.iter().filter(|l| l.label == "mieli").collect();
+    assert_eq!(mieli.len(), 2);
+    assert_ne!(mieli[0].position, mieli[1].position);
+
+    let rep = report(&multi_bytes, "tuli");
+    assert_eq!(rep.run, vec!["tuli", "tuli"]);
+    assert_eq!(rep.result.unwrap().position, tuli[0].position);
+    assert_eq!(rep.order_breaks, 0);
+
+    let ijs: Vec<_> = multi_labels.iter().filter(|l| l.label == "ijs").collect();
+    assert_eq!(ijs.len(), 2);
+    assert_ne!(ijs[0].position, ijs[1].position);
+    assert_eq!(multi_labels.iter().filter(|l| l.label == "ĳs").count(), 0);
+    let ijs_rep = report(&multi_bytes, "ijs");
+    assert_eq!(ijs_rep.run, vec!["ijs", "ijs"]);
+    assert_eq!(ijs_rep.order_breaks, 0);
+
+    let ru_bytes = build_words("ru_multi", "ru", &["за́мок", "замо́к"], &["--multi-entry"]);
+    let ru_labels = kindling::lookup::orth_labels(&ru_bytes).unwrap();
+    let zamok: Vec<_> = ru_labels.iter().filter(|l| l.label == "замок").collect();
+    assert_eq!(zamok.len(), 2);
+    assert_ne!(zamok[0].position, zamok[1].position);
+    let ru_rep = report(&ru_bytes, "замок");
+    assert_eq!(ru_rep.run, vec!["замок", "замок"]);
+    assert_eq!(ru_rep.order_breaks, 0);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
