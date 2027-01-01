@@ -6236,8 +6236,9 @@ fn build_lookup_terms_inner(
             let Some(lower_targets) = terms.get(&lowercase) else {
                 continue;
             };
-            let target_ord = lower_targets.first_target().3;
-            if terms[&label].contains_ordinal(target_ord) {
+            // Only a shared single entry makes the alias redundant. With
+            // multiple targets the prefix can put a different headword first.
+            if lower_targets.len() == 1 && lower_targets.same_ordinals(&terms[&label]) {
                 continue;
             }
             let cloned = lower_targets.clone();
@@ -7359,6 +7360,41 @@ mod punctuated_label_order_tests {
         let labels = sorted_in(&["über", "ÜBER-", "zu", "Zu--"], "de", false, false);
         assert!(!labels.iter().any(|l| l == "ÜBER"), "{labels:?}");
         assert!(labels.iter().any(|l| l == "Zu"), "{labels:?}");
+    }
+
+    #[test]
+    fn german_capitalized_prefix_keeps_lowercase_targets_in_multi_entry_mode() {
+        let positions = [(0, 10), (100, 10)];
+        for (word, prefix) in [(0, 1), (1, 0)] {
+            let mut entries = [entry("nach"), entry("Nach-")];
+            entries.swap(0, word);
+            entries[word].inflections.push("Nach-".into());
+
+            // Even when both labels reach the same entries, their headwords
+            // take priority in opposite orders.
+            for reciprocal in [false, true] {
+                if reciprocal {
+                    entries[prefix].inflections.push("nach".into());
+                }
+                let (terms, _) = build_lookup_terms_inner(
+                    &entries, &positions, b"", false, true, "de", false, false,
+                );
+                let targets = |label: &str| {
+                    terms
+                        .iter()
+                        .filter(|t| t.label == label)
+                        .map(|t| t.source_ordinal)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(targets("Nach-"), [prefix, word]);
+                let expected = if reciprocal {
+                    vec![word, prefix]
+                } else {
+                    vec![word]
+                };
+                assert_eq!(targets("Nach"), expected);
+            }
+        }
     }
 
     #[test]
